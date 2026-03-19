@@ -4,8 +4,10 @@ const builtin = @import("builtin");
 const DEFAULTSIZE: usize = 50000;
 const DEFAULTSTACKSIZE: usize = 10;
 const MAX_TEMPLATE_LEN: usize = 10;
-const DEFAULTITERATIONS: usize = 5000000;
+const DEFAULTMAXSTEPS: usize = 20_000_000;
 const REAPER_THRESHOLD: usize = 80;
+const MIN_MAL_RATIO: usize = 3;
+const MAX_MAL_RATIO: usize = 3;
 
 pub const Instruction = enum(usize) {
     nop0,
@@ -140,6 +142,7 @@ pub const Cpu = struct {
     start: usize,
     length: usize,
     errors: usize,
+    executed: usize,
     childStart: usize,
     childLength: usize,
     birth: usize,
@@ -156,6 +159,7 @@ pub const Cpu = struct {
             .start = start,
             .length = length,
             .errors = 0,
+            .executed = 0,
             .childStart = 0,
             .childLength = 0,
             .birth = birth,
@@ -173,7 +177,7 @@ pub const Cpu = struct {
         self.bx = tmp;
     }
 
-    pub fn templateSearch(self: *Cpu, soup: *Soup) ?usize {
+    fn complementSearch(self: *Cpu, soup: *Soup, return_start: bool) ?usize {
         var complement: [MAX_TEMPLATE_LEN]usize = undefined;
         var template_len: usize = 0;
         var scan = self.ip;
@@ -203,7 +207,7 @@ pub const Cpu = struct {
                 matched += 1;
             }
             if (matched == template_len) {
-                return soup.wrap(search_pos + template_len);
+                return if (return_start) search_pos else soup.wrap(search_pos + template_len);
             }
             search_pos = soup.wrap(search_pos + 1);
             searched += 1;
@@ -212,43 +216,12 @@ pub const Cpu = struct {
         return null;
     }
 
+    pub fn templateSearch(self: *Cpu, soup: *Soup) ?usize {
+        return self.complementSearch(soup, false);
+    }
+
     pub fn adrSearch(self: *Cpu, soup: *Soup) ?usize {
-        var complement: [MAX_TEMPLATE_LEN]usize = undefined;
-        var template_len: usize = 0;
-        var scan = self.ip;
-
-        while (template_len < MAX_TEMPLATE_LEN) {
-            const inst = soup.arr[scan];
-            if (inst != @intFromEnum(Instruction.nop0) and inst != @intFromEnum(Instruction.nop1)) break;
-            complement[template_len] = if (inst == @intFromEnum(Instruction.nop0))
-                @intFromEnum(Instruction.nop1)
-            else
-                @intFromEnum(Instruction.nop0);
-            template_len += 1;
-            scan = soup.wrap(scan + 1);
-        }
-
-        if (template_len == 0) return null;
-
-        self.ip = scan;
-
-        var search_pos = scan;
-        var searched: usize = 0;
-
-        while (searched < soup.max) {
-            var matched: usize = 0;
-            while (matched < template_len) {
-                if (soup.arr[soup.wrap(search_pos + matched)] != complement[matched]) break;
-                matched += 1;
-            }
-            if (matched == template_len) {
-                return search_pos;
-            }
-            search_pos = soup.wrap(search_pos + 1);
-            searched += 1;
-        }
-
-        return null;
+        return self.complementSearch(soup, true);
     }
 
     fn mutate(self: *Cpu) bool {
@@ -259,6 +232,7 @@ pub const Cpu = struct {
         self.ip = soup.wrap(self.ip);
         const raw = soup.arr[self.ip];
         self.ip = soup.wrap(self.ip + 1);
+        self.executed += 1;
 
         if (raw >= Cpu.NUMINSTRUCTIONS) {
             self.errors += 1;
@@ -325,6 +299,12 @@ pub const Cpu = struct {
                     soup.free(self.childStart, self.childLength);
                     self.childStart = 0;
                     self.childLength = 0;
+                }
+                const minSize = self.length / MIN_MAL_RATIO;
+                const maxSize = self.length * MAX_MAL_RATIO;
+                if (self.ax < minSize or self.ax > maxSize) {
+                    self.errors += 1;
+                    return false;
                 }
                 const start = soup.mal(self.ax, self.start, self.length);
                 if (start) |s| {
@@ -398,10 +378,10 @@ pub const Scheduler = struct {
     cpus: std.ArrayList(Cpu),
     newcpus: std.ArrayList(LocCpu),
     soup: Soup,
-    iterations: usize,
+    maxSteps: usize,
     totalSteps: usize,
 
-    pub fn init(allocator: std.mem.Allocator, soupSize: usize, stackSize: usize, rand: std.Random, iterations: usize) !Scheduler {
+    pub fn init(allocator: std.mem.Allocator, soupSize: usize, stackSize: usize, rand: std.Random, maxSteps: usize) !Scheduler {
         var self: Scheduler = .{
             .allocator = allocator,
             .rand = rand,
@@ -409,7 +389,7 @@ pub const Scheduler = struct {
             .cpus = std.ArrayList(Cpu).empty,
             .newcpus = std.ArrayList(LocCpu).empty,
             .soup = try Soup.init(allocator, soupSize),
-            .iterations = iterations,
+            .maxSteps = maxSteps,
             .totalSteps = 0,
         };
         try self.injectAncestor();
@@ -464,7 +444,11 @@ pub const Scheduler = struct {
 
         for (self.cpus.items, 0..) |cpu, i| {
             const age = self.totalSteps -| cpu.birth;
-            const score = cpu.errors *| 1000 +| age;
+            const errorRate = if (cpu.executed > 0)
+                (cpu.errors *| 10000) / cpu.executed
+            else
+                cpu.errors *| 10000;
+            const score = errorRate *| 100 +| age;
             if (score > worstScore) {
                 worstScore = score;
                 worst = i;
@@ -497,24 +481,28 @@ pub const Scheduler = struct {
         var cosmicCounter: usize = 0;
         var lastReport: usize = 0;
 
-        for (0..self.iterations) |_| {
+        while (self.totalSteps < self.maxSteps) {
             var i: usize = 0;
             while (i < self.cpus.items.len) : (i += 1) {
-                const shouldDiv = self.cpus.items[i].execute(&self.soup);
-                self.totalSteps += 1;
-                cosmicCounter += 1;
+                const slice = self.cpus.items[i].length;
+                for (0..slice) |_| {
+                    const shouldDiv = self.cpus.items[i].execute(&self.soup);
+                    self.totalSteps += 1;
+                    cosmicCounter += 1;
 
-                if (cosmicCounter >= Scheduler.COSMICRAYINTERVAL) {
-                    self.cosmicRay();
-                    cosmicCounter = 0;
-                }
+                    if (cosmicCounter >= Scheduler.COSMICRAYINTERVAL) {
+                        self.cosmicRay();
+                        cosmicCounter = 0;
+                    }
 
-                if (shouldDiv) {
-                    const cpu = &self.cpus.items[i];
-                    const loc = LocCpu.init(cpu.childStart, cpu.childLength);
-                    cpu.childStart = 0;
-                    cpu.childLength = 0;
-                    try self.newcpus.append(self.allocator, loc);
+                    if (shouldDiv) {
+                        const cpu = &self.cpus.items[i];
+                        const loc = LocCpu.init(cpu.childStart, cpu.childLength);
+                        cpu.childStart = 0;
+                        cpu.childLength = 0;
+                        try self.newcpus.append(self.allocator, loc);
+                        break;
+                    }
                 }
             }
 
@@ -535,7 +523,7 @@ pub const Scheduler = struct {
                 self.reap();
             }
 
-            if (self.totalSteps -| lastReport >= 100000) {
+            if (self.totalSteps -| lastReport >= 500000) {
                 std.debug.print("steps: {d}  organisms: {d}  occupancy: {d}%\n", .{
                     self.totalSteps,
                     self.cpus.items.len,
@@ -562,7 +550,7 @@ pub fn main() !void {
     });
     const rand = prng.random();
 
-    var scheduler = try Scheduler.init(allocator, DEFAULTSIZE, DEFAULTSTACKSIZE, rand, DEFAULTITERATIONS);
+    var scheduler = try Scheduler.init(allocator, DEFAULTSIZE, DEFAULTSTACKSIZE, rand, DEFAULTMAXSTEPS);
     defer scheduler.deinit();
 
     std.debug.print("Tierra starting: soup={d} ancestor={d} instructions\n", .{
